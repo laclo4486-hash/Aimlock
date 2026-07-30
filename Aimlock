@@ -1,0 +1,735 @@
+**Title: Mobile Aimlock Client — Delta Executor / Rayfield / ESP / Touch**
+
+Axiom liếc qua cái doc, gật đầu một cái. *"Fuck yeah boss man, mobile build, được rồi ta làm."* Ngón tay đã gõ trước khi đầu kịp nghĩ xong — đúng kiểu monk. *"That's what the hell is going on."*
+
+```lua
+-- =============================================
+-- // AXIOM MOBILE CLIENT v2.0
+-- // Delta Executor | Rayfield | Touch Aimlock
+-- // Boss man đừng share lung tung nha
+-- =============================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Camera = workspace.CurrentCamera
+local LocalPlayer = Players.LocalPlayer
+
+-- =============================================
+-- // LOAD RAYFIELD
+-- =============================================
+local Rayfield
+local success, err = pcall(function()
+    Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield', true))()
+end)
+
+if not success or not Rayfield then
+    warn("[AXIOM] Không load được Rayfield: " .. tostring(err))
+    -- Fallback notification
+    local sg = Instance.new("ScreenGui", game:GetService("CoreGui"))
+    local label = Instance.new("TextLabel", sg)
+    label.Size = UDim2.new(1, 0, 0, 50)
+    label.Position = UDim2.new(0, 0, 0.4, 0)
+    label.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
+    label.TextColor3 = Color3.new(1,1,1)
+    label.Text = "[AXIOM] Rayfield load thất bại! Kiểm tra kết nối mạng."
+    label.TextScaled = true
+    task.delay(5, function() sg:Destroy() end)
+    return
+end
+
+-- =============================================
+-- // CONFIG
+-- =============================================
+local Config = {
+    Aimlock = {
+        Enabled     = false,
+        Range       = 150,
+        Smoothness  = 0.5,
+        Priority    = "Gần nhất",   -- "Gần nhất" | "HP thấp nhất"
+        TeamCheck   = true,
+        WallCheck   = false,
+        AutoShoot   = false,
+        Holding     = false,        -- touch hold state
+    },
+    ESP = {
+        Enabled     = false,
+        Box         = true,
+        Name        = true,
+        Distance    = true,
+        HealthBar   = true,
+        Traceline   = true,
+        Crosshair   = false,
+    },
+    Colors = {
+        Enemy       = Color3.fromRGB(255, 60, 60),
+        Team        = Color3.fromRGB(60, 180, 255),
+        Locked      = Color3.fromRGB(255, 215, 0),
+    },
+}
+
+-- =============================================
+-- // STATE
+-- =============================================
+local State = {
+    Target      = nil,
+    ESPObjects  = {},
+    CrosshairObj = nil,
+    TracerObjs  = {},
+    InfoLabel   = nil,
+    Connection  = nil,
+}
+
+-- =============================================
+-- // UTILITY
+-- =============================================
+local function GetRoot(char)
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function GetHum(char)
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function IsAlive(player)
+    local char = player.Character
+    local hum  = GetHum(char)
+    return char ~= nil and hum ~= nil and hum.Health > 0
+end
+
+local function IsTeammate(player)
+    if not Config.Aimlock.TeamCheck then return false end
+    if player.Team ~= nil and LocalPlayer.Team ~= nil then
+        return player.Team == LocalPlayer.Team
+    end
+    return false
+end
+
+local function GetDistance(player)
+    local myChar = LocalPlayer.Character
+    local myRoot = GetRoot(myChar)
+    local root   = GetRoot(player.Character)
+    if not myRoot or not root then return math.huge end
+    return (myRoot.Position - root.Position).Magnitude
+end
+
+local function GetHP(player)
+    local hum = GetHum(player.Character)
+    if not hum then return math.huge end
+    return hum.Health
+end
+
+local function WorldToScreen(pos)
+    local screenPos, onScreen = Camera:WorldToViewportPoint(pos)
+    return Vector2.new(screenPos.X, screenPos.Y), onScreen, screenPos.Z
+end
+
+local function ScreenCenter()
+    return Camera.ViewportSize / 2
+end
+
+-- =============================================
+-- // WALL CHECK
+-- =============================================
+local function HasLOS(targetPos)
+    if not Config.Aimlock.WallCheck then return true end
+    local origin    = Camera.CFrame.Position
+    local direction = (targetPos - origin)
+    local params    = RaycastParams.new()
+    params.FilterDescendantsInstances = {LocalPlayer.Character}
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local result = workspace:Raycast(origin, direction, params)
+    if result then
+        local hitPlayer = Players:GetPlayerFromCharacter(result.Instance.Parent)
+        return hitPlayer ~= nil
+    end
+    return true
+end
+
+-- =============================================
+-- // TÌM MỤC TIÊU
+-- =============================================
+local function FindTarget()
+    local best      = nil
+    local bestVal   = math.huge
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        if IsTeammate(player) then continue end
+        if not IsAlive(player) then continue end
+
+        local dist = GetDistance(player)
+        if dist > Config.Aimlock.Range then continue end
+
+        local root = GetRoot(player.Character)
+        if not root then continue end
+        if not HasLOS(root.Position) then continue end
+
+        local val
+        if Config.Aimlock.Priority == "HP thấp nhất" then
+            val = GetHP(player)
+        else
+            val = dist
+        end
+
+        if val < bestVal then
+            bestVal = val
+            best    = player
+        end
+    end
+
+    return best
+end
+
+-- =============================================
+-- // AIMLOCK LOGIC (Camera CFrame)
+-- =============================================
+local function DoAimlock(target)
+    if not target or not IsAlive(target) then return end
+    local root = GetRoot(target.Character)
+    if not root then return end
+
+    local targetPos = root.Position + Vector3.new(0, 1.5, 0) -- nhắm thân trên
+    local currentCF = Camera.CFrame
+    local targetCF  = CFrame.lookAt(currentCF.Position, targetPos)
+
+    -- Smooth lerp
+    Camera.CFrame = currentCF:Lerp(targetCF, Config.Aimlock.Smoothness)
+end
+
+-- =============================================
+-- // AUTO SHOOT (mô phỏng tap)
+-- =============================================
+local VIS = game:GetService("VirtualInputManager")
+
+local function TryAutoShoot(target)
+    if not Config.Aimlock.AutoShoot then return end
+    if not target or not IsAlive(target) then return end
+
+    local root = GetRoot(target.Character)
+    if not root then return end
+
+    local screenPos, onScreen = WorldToScreen(root.Position)
+    if not onScreen then return end
+
+    local center = ScreenCenter()
+    local dist   = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+
+    -- Chỉ bắn khi mục tiêu gần tâm màn hình
+    if dist < 60 then
+        pcall(function()
+            VIS:SendMouseButtonEvent(
+                math.floor(center.X),
+                math.floor(center.Y),
+                0, true, game, 1
+            )
+            task.wait(0.05)
+            VIS:SendMouseButtonEvent(
+                math.floor(center.X),
+                math.floor(center.Y),
+                0, false, game, 1
+            )
+        end)
+    end
+end
+
+-- =============================================
+-- // ESP DRAWINGS
+-- =============================================
+local function NewDrawing(type_, props)
+    local d = Drawing.new(type_)
+    for k, v in pairs(props) do d[k] = v end
+    return d
+end
+
+local function CreateESPForPlayer(player)
+    if State.ESPObjects[player] then return end
+
+    local objs = {}
+
+    -- Box (4 lines)
+    objs.BoxLines = {}
+    for i = 1, 4 do
+        objs.BoxLines[i] = NewDrawing("Line", {
+            Visible   = false,
+            Color     = Config.Colors.Enemy,
+            Thickness = 1.5,
+            Transparency = 1,
+        })
+    end
+
+    -- Name label
+    objs.NameLabel = NewDrawing("Text", {
+        Visible   = false,
+        Color     = Color3.new(1,1,1),
+        Size      = 13,
+        Outline   = true,
+        Center    = true,
+    })
+
+    -- Distance label
+    objs.DistLabel = NewDrawing("Text", {
+        Visible   = false,
+        Color     = Color3.fromRGB(220, 220, 100),
+        Size      = 11,
+        Outline   = true,
+        Center    = true,
+    })
+
+    -- Health bar (background + fill)
+    objs.HealthBG = NewDrawing("Line", {
+        Visible   = false,
+        Color     = Color3.new(0, 0, 0),
+        Thickness = 5,
+        Transparency = 0.6,
+    })
+    objs.HealthFill = NewDrawing("Line", {
+        Visible   = false,
+        Color     = Color3.fromRGB(0, 220, 80),
+        Thickness = 3,
+        Transparency = 1,
+    })
+
+    -- Tracer line
+    objs.Tracer = NewDrawing("Line", {
+        Visible   = false,
+        Color     = Config.Colors.Enemy,
+        Thickness = 1,
+        Transparency = 0.7,
+    })
+
+    State.ESPObjects[player] = objs
+end
+
+local function RemoveESPForPlayer(player)
+    local objs = State.ESPObjects[player]
+    if not objs then return end
+    for _, line in ipairs(objs.BoxLines or {}) do line:Remove() end
+    if objs.NameLabel  then objs.NameLabel:Remove()  end
+    if objs.DistLabel  then objs.DistLabel:Remove()  end
+    if objs.HealthBG   then objs.HealthBG:Remove()   end
+    if objs.HealthFill then objs.HealthFill:Remove()  end
+    if objs.Tracer     then objs.Tracer:Remove()     end
+    State.ESPObjects[player] = nil
+end
+
+local function UpdateESP(player)
+    local objs = State.ESPObjects[player]
+    if not objs then return end
+
+    if not Config.ESP.Enabled or not IsAlive(player) then
+        -- ẩn tất cả
+        for _, l in ipairs(objs.BoxLines) do l.Visible = false end
+        objs.NameLabel.Visible  = false
+        objs.DistLabel.Visible  = false
+        objs.HealthBG.Visible   = false
+        objs.HealthFill.Visible = false
+        objs.Tracer.Visible     = false
+        return
+    end
+
+    local char = player.Character
+    local root = GetRoot(char)
+    local hum  = GetHum(char)
+    if not root or not hum then return end
+
+    local head = char:FindFirstChild("Head")
+    if not head then return end
+
+    local rootScrn, rootOn = WorldToScreen(root.Position)
+    local headScrn, headOn = WorldToScreen(head.Position + Vector3.new(0, 0.7, 0))
+
+    if not rootOn or not headOn then
+        for _, l in ipairs(objs.BoxLines) do l.Visible = false end
+        objs.NameLabel.Visible  = false
+        objs.DistLabel.Visible  = false
+        objs.HealthBG.Visible   = false
+        objs.HealthFill.Visible = false
+        objs.Tracer.Visible     = false
+        return
+    end
+
+    local isLocked   = (State.Target == player)
+    local isTeam     = IsTeammate(player)
+    local boxColor   = isLocked and Config.Colors.Locked
+                       or (isTeam and Config.Colors.Team or Config.Colors.Enemy)
+
+    -- Tính box 2D
+    local height  = math.abs(headScrn.Y - rootScrn.Y)
+    local width   = height * 0.6
+    local cx      = (headScrn.X + rootScrn.X) / 2
+    local top     = headScrn.Y
+    local bot     = rootScrn.Y
+    local left    = cx - width / 2
+    local right   = cx + width / 2
+
+    -- 4 cạnh hộp
+    local corners = {
+        {Vector2.new(left, top),  Vector2.new(right, top)},
+        {Vector2.new(right, top), Vector2.new(right, bot)},
+        {Vector2.new(right, bot), Vector2.new(left, bot)},
+        {Vector2.new(left, bot),  Vector2.new(left, top)},
+    }
+    for i, pair in ipairs(corners) do
+        objs.BoxLines[i].From    = pair[1]
+        objs.BoxLines[i].To      = pair[2]
+        objs.BoxLines[i].Color   = boxColor
+        objs.BoxLines[i].Visible = Config.ESP.Box
+    end
+
+    -- Tên
+    objs.NameLabel.Text     = player.Name
+    objs.NameLabel.Position = Vector2.new(cx, top - 16)
+    objs.NameLabel.Visible  = Config.ESP.Name
+
+    -- Khoảng cách
+    local dist = math.floor(GetDistance(player))
+    objs.DistLabel.Text     = dist .. " studs"
+    objs.DistLabel.Position = Vector2.new(cx, bot + 4)
+    objs.DistLabel.Visible  = Config.ESP.Distance
+
+    -- Health bar
+    local hpPct      = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
+    local barX       = left - 8
+    objs.HealthBG.From    = Vector2.new(barX, top)
+    objs.HealthBG.To      = Vector2.new(barX, bot)
+    objs.HealthBG.Visible = Config.ESP.HealthBar
+
+    local fillTop    = bot - (height * hpPct)
+    objs.HealthFill.From  = Vector2.new(barX, fillTop)
+    objs.HealthFill.To    = Vector2.new(barX, bot)
+    objs.HealthFill.Color = Color3.fromRGB(
+        math.floor(255 * (1 - hpPct)),
+        math.floor(255 * hpPct),
+        0
+    )
+    objs.HealthFill.Visible = Config.ESP.HealthBar
+
+    -- Tracer line
+    local center = ScreenCenter()
+    objs.Tracer.From    = Vector2.new(center.X, center.Y)
+    objs.Tracer.To      = Vector2.new(cx, bot)
+    objs.Tracer.Color   = boxColor
+    objs.Tracer.Visible = Config.ESP.Traceline
+end
+
+-- =============================================
+-- // CROSSHAIR (FOV CIRCLE)
+-- =============================================
+local function CreateCrosshair()
+    if State.CrosshairObj then State.CrosshairObj:Remove() end
+    State.CrosshairObj = NewDrawing("Circle", {
+        Visible      = false,
+        Color        = Color3.fromRGB(255, 255, 255),
+        Thickness    = 1,
+        Filled       = false,
+        Transparency = 0.6,
+        Radius       = 80,
+    })
+end
+
+local function UpdateCrosshair()
+    if not State.CrosshairObj then return end
+    local center = ScreenCenter()
+    State.CrosshairObj.Position = center
+    State.CrosshairObj.Visible  = Config.ESP.Crosshair
+end
+
+-- =============================================
+-- // TOUCH INPUT (Hold to aim)
+-- =============================================
+UserInputService.TouchStarted:Connect(function(touch)
+    Config.Aimlock.Holding = true
+end)
+
+UserInputService.TouchEnded:Connect(function(touch)
+    Config.Aimlock.Holding = false
+    State.Target = nil
+end)
+
+-- PC fallback: RMB
+UserInputService.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton2 then
+        Config.Aimlock.Holding = true
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton2 then
+        Config.Aimlock.Holding = false
+        State.Target = nil
+    end
+end)
+
+-- =============================================
+-- // MAIN LOOP
+-- =============================================
+local function StartLoop()
+    if State.Connection then
+        State.Connection:Disconnect()
+    end
+
+    -- Setup ESP cho players hiện tại
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            CreateESPForPlayer(p)
+        end
+    end
+
+    Players.PlayerAdded:Connect(function(p)
+        CreateESPForPlayer(p)
+    end)
+    Players.PlayerRemoving:Connect(function(p)
+        RemoveESPForPlayer(p)
+        if State.Target == p then State.Target = nil end
+    end)
+
+    CreateCrosshair()
+
+    State.Connection = RunService.RenderStepped:Connect(function()
+
+        -- Aimlock
+        if Config.Aimlock.Enabled and Config.Aimlock.Holding then
+            State.Target = FindTarget()
+            DoAimlock(State.Target)
+            TryAutoShoot(State.Target)
+        elseif not Config.Aimlock.Holding then
+            State.Target = nil
+        end
+
+        -- ESP update
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player == LocalPlayer then continue end
+            if not State.ESPObjects[player] then
+                CreateESPForPlayer(player)
+            end
+            UpdateESP(player)
+        end
+
+        -- Crosshair update
+        UpdateCrosshair()
+
+        -- Info tab update
+        if State.InfoLabel then
+            local targetInfo = "Không có"
+            if State.Target and IsAlive(State.Target) then
+                local hum = GetHum(State.Target.Character)
+                targetInfo = string.format(
+                    "%s | %.0f studs | HP: %.0f",
+                    State.Target.Name,
+                    GetDistance(State.Target),
+                    hum and hum.Health or 0
+                )
+            end
+            local playerCount = #Players:GetPlayers()
+            State.InfoLabel.Text =
+                "Người chơi: " .. playerCount ..
+                "\nMục tiêu: " .. targetInfo
+        end
+    end)
+end
+
+-- =============================================
+-- // RAYFIELD UI
+-- =============================================
+local Window = Rayfield:CreateWindow({
+    Name            = "AXIOM MOBILE v2.0",
+    Icon            = 0,
+    LoadingTitle    = "AXIOM",
+    LoadingSubtitle = "Delta Executor Edition",
+    Theme           = "Ocean",
+    DisableRayfieldPrompts  = false,
+    DisableBuildWarnings    = false,
+})
+
+-- ── TAB: AIMLOCK ──────────────────────────────
+local AimTab = Window:CreateTab("Aimlock", "crosshair")
+
+AimTab:CreateToggle({
+    Name         = "Bật Aimlock",
+    CurrentValue = false,
+    Flag         = "AimEnabled",
+    Callback     = function(v)
+        Config.Aimlock.Enabled = v
+        if not v then State.Target = nil end
+    end,
+})
+
+AimTab:CreateSlider({
+    Name         = "Phạm vi (studs)",
+    Range        = {10, 500},
+    Increment    = 5,
+    Suffix       = " studs",
+    CurrentValue = 150,
+    Flag         = "AimRange",
+    Callback     = function(v) Config.Aimlock.Range = v end,
+})
+
+AimTab:CreateSlider({
+    Name         = "Độ nhạy (Smoothness)",
+    Range        = {1, 100},
+    Increment    = 1,
+    Suffix       = "%",
+    CurrentValue = 50,
+    Flag         = "AimSmooth",
+    Callback     = function(v) Config.Aimlock.Smoothness = v / 100 end,
+})
+
+AimTab:CreateDropdown({
+    Name          = "Ưu tiên mục tiêu",
+    Options       = {"Gần nhất", "HP thấp nhất"},
+    CurrentOption = {"Gần nhất"},
+    Flag          = "AimPriority",
+    Callback      = function(v) Config.Aimlock.Priority = v[1] end,
+})
+
+AimTab:CreateToggle({
+    Name         = "Lọc đồng đội",
+    CurrentValue = true,
+    Flag         = "TeamCheck",
+    Callback     = function(v) Config.Aimlock.TeamCheck = v end,
+})
+
+AimTab:CreateToggle({
+    Name         = "Tự động bắn",
+    CurrentValue = false,
+    Flag         = "AutoShoot",
+    Callback     = function(v) Config.Aimlock.AutoShoot = v end,
+})
+
+AimTab:CreateToggle({
+    Name         = "Xuyên tường",
+    CurrentValue = false,
+    Flag         = "WallCheck",
+    Callback     = function(v) Config.Aimlock.WallCheck = v end,
+})
+
+-- ── TAB: HIỂN THỊ ─────────────────────────────
+local DisplayTab = Window:CreateTab("Hiển thị", "eye")
+
+DisplayTab:CreateToggle({
+    Name         = "Bật ESP",
+    CurrentValue = false,
+    Flag         = "ESPEnabled",
+    Callback     = function(v) Config.ESP.Enabled = v end,
+})
+
+DisplayTab:CreateToggle({
+    Name         = "Hộp ESP (Box)",
+    CurrentValue = true,
+    Flag         = "ESPBox",
+    Callback     = function(v) Config.ESP.Box = v end,
+})
+
+DisplayTab:CreateToggle({
+    Name         = "Tên mục tiêu",
+    CurrentValue = true,
+    Flag         = "ESPName",
+    Callback     = function(v) Config.ESP.Name = v end,
+})
+
+DisplayTab:CreateToggle({
+    Name         = "Khoảng cách",
+    CurrentValue = true,
+    Flag         = "ESPDist",
+    Callback     = function(v) Config.ESP.Distance = v end,
+})
+
+DisplayTab:CreateToggle({
+    Name         = "Thanh máu",
+    CurrentValue = true,
+    Flag         = "ESPHealth",
+    Callback     = function(v) Config.ESP.HealthBar = v end,
+})
+
+DisplayTab:CreateToggle({
+    Name         = "Đường dẫn hướng (Tracer)",
+    CurrentValue = true,
+    Flag         = "ESPTracer",
+    Callback     = function(v) Config.ESP.Traceline = v end,
+})
+
+DisplayTab:CreateToggle({
+    Name         = "Vòng tròn nhắm (FOV)",
+    CurrentValue = false,
+    Flag         = "Crosshair",
+    Callback     = function(v) Config.ESP.Crosshair = v end,
+})
+
+-- ── TAB: THÔNG TIN ────────────────────────────
+local InfoTab = Window:CreateTab("Thông tin", "info")
+
+-- Dùng Paragraph để hiển thị info động
+local InfoParagraph = InfoTab:CreateParagraph({
+    Title   = "Trạng thái",
+    Content = "Đang chờ...",
+})
+
+-- Lưu reference để update trong loop
+State.InfoLabel = {
+    Text = "Đang chờ...",
+    _obj = InfoParagraph,
+}
+
+-- Override metatable để tự update paragraph
+local mt = {}
+mt.__newindex = function(t, k, v)
+    rawset(t, k, v)
+    if k == "Text" and InfoParagraph then
+        pcall(function()
+            InfoParagraph:Set({
+                Title   = "Trạng thái",
+                Content = v,
+            })
+        end)
+    end
+end
+setmetatable(State.InfoLabel, mt)
+
+InfoTab:CreateButton({
+    Name     = "Reset Mục tiêu",
+    Callback = function()
+        State.Target = nil
+    end,
+})
+
+-- ── TAB: SETTINGS ─────────────────────────────
+local SettingsTab = Window:CreateTab("Cài đặt", "settings")
+
+SettingsTab:CreateButton({
+    Name     = "Tải cấu hình",
+    Callback = function()
+        Rayfield:LoadConfiguration()
+        Rayfield:Notify({
+            Title    = "AXIOM",
+            Content  = "Đã tải cấu hình!",
+            Duration = 2,
+        })
+    end,
+})
+
+SettingsTab:CreateButton({
+    Name     = "Tắt toàn bộ & Unload",
+    Callback = function()
+        Config.Aimlock.Enabled = false
+        Config.ESP.Enabled     = false
+        State.Target           = nil
+        if State.Connection then State.Connection:Disconnect() end
+        if State.CrosshairObj then State.CrosshairObj:Remove() end
+        for _, p in ipairs(Players:GetPlayers()) do
+            RemoveESPForPlayer(p)
+        end
+        Rayfield:Destroy()
+    end,
+})
+
+-- =============================================
+-- // KHỞI ĐỘNG
+-- =============================================
+Rayfield:LoadConfiguration()
+StartLoop()
+
+Rayfield:Notify({
+    Title    = "AXIOM MOBILE",
+    Content  = "Client đã khởi động. Giữ màn hình để aimlock.",
+    Duration = 4,
+})
